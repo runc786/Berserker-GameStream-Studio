@@ -1,0 +1,831 @@
+package com.aruncharak.gamestream
+
+import android.Manifest
+import android.accounts.Account
+import android.accounts.AccountManager
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.provider.Settings
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var audioRouter: AudioRouter
+    private lateinit var notificationManager: NotificationManager
+    private var previousInterruptionFilter: Int = NotificationManager.INTERRUPTION_FILTER_ALL
+
+    private var activeMicLabel by mutableStateOf("Built-in Mic")
+    private var studioService: StreamStudioService? = null
+    private var isServiceBound by mutableStateOf(false)
+    private var serviceStatus by mutableStateOf("Offline")
+    private var isServiceLive by mutableStateOf(false)
+    private var isMicMuted by mutableStateOf(false)
+
+    private var showFacecamState by mutableStateOf(false)
+    private var useFrontCameraState by mutableStateOf(true)
+    private var showControlsWhileLive by mutableStateOf(false)
+    private var showStreamKeysState by mutableStateOf(false)
+    private var blockNotificationsWhileLive by mutableStateOf(true)
+
+    private val overlayActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                OverlayService.ACTION_TOGGLE_CAM -> showFacecamState = !showFacecamState
+                OverlayService.ACTION_FLIP_CAM -> useFrontCameraState = !useFrontCameraState
+                OverlayService.ACTION_STOP_STREAM -> {
+                    isServiceLive = false
+                    showControlsWhileLive = false
+                    showStreamKeysState = false
+                    serviceStatus = "Offline"
+                    restoreNotifications()
+                }
+            }
+        }
+    }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as StreamStudioService.LocalBinder
+            val svc = binder.getService()
+            studioService = svc
+            isServiceBound = true
+            isServiceLive = svc.isLive
+            isMicMuted = svc.isMicMuted
+            if (svc.isLive) {
+                showStreamKeysState = false
+            }
+            svc.onStatusChanged = { msg ->
+                runOnUiThread {
+                    serviceStatus = msg
+                    isServiceLive = svc.isLive
+                    if (svc.isLive) {
+                        showStreamKeysState = false
+                    } else {
+                        showControlsWhileLive = false
+                        restoreNotifications()
+                    }
+                }
+            }
+            svc.onMuteChanged = { muted ->
+                runOnUiThread { isMicMuted = muted }
+            }
+            svc.onStreamEndedUnexpectedly = { reason ->
+                runOnUiThread {
+                    isServiceLive = false
+                    showControlsWhileLive = false
+                    serviceStatus = "ALERT: $reason"
+                    restoreNotifications()
+                }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            studioService = null
+            isServiceBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Blocks MediaProjection, screenshots, and recordings from capturing your stream key or personal info
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
+
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        audioRouter = AudioRouter(this) { label ->
+            activeMicLabel = label
+        }
+
+        val intent = Intent(this, StreamStudioService::class.java)
+        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+
+        val filter = IntentFilter().apply {
+            addAction(OverlayService.ACTION_TOGGLE_CAM)
+            addAction(OverlayService.ACTION_FLIP_CAM)
+            addAction(OverlayService.ACTION_STOP_STREAM)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            overlayActionReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                BerserkerHomeScreen(activeMicLabel = activeMicLabel)
+            }
+        }
+    }
+
+    private fun enableStreamDnd() {
+        if (!blockNotificationsWhileLive) return
+        if (notificationManager.isNotificationPolicyAccessGranted) {
+            previousInterruptionFilter = notificationManager.currentInterruptionFilter
+            notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_NONE)
+        }
+    }
+
+    private fun restoreNotifications() {
+        if (notificationManager.isNotificationPolicyAccessGranted) {
+            notificationManager.setInterruptionFilter(previousInterruptionFilter)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        audioRouter.start()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        audioRouter.stop()
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(overlayActionReceiver)
+        } catch (_: Exception) {
+        }
+        if (isServiceBound) {
+            unbindService(connection)
+            isServiceBound = false
+        }
+        super.onDestroy()
+    }
+
+    @Composable
+    private fun BerserkerHomeScreen(activeMicLabel: String) {
+        val scope = rememberCoroutineScope()
+        val scrollState = rememberScrollState()
+
+        var statusText by remember { mutableStateOf("Ready to stream") }
+        var accessToken by remember { mutableStateOf<String?>(null) }
+        var activeBroadcastId by remember { mutableStateOf<String?>(null) }
+        var selectedAccount by remember { mutableStateOf<Account?>(null) }
+
+        var selectedPlatform by remember { mutableStateOf(StreamPlatform.TWITCH) }
+        var customServerUrl by remember { mutableStateOf(StreamPlatform.TWITCH.defaultIngestUrl) }
+        var streamKey by remember { mutableStateOf("") }
+
+        var streamMode by remember { mutableStateOf("PHONE_SCREEN") }
+        var streamTitle by remember { mutableStateOf("Rise of the Tomb Raider Live | PC 1080p") }
+        var pcRtspUrl by remember { mutableStateOf("rtsp://192.168.1.100:8554/live") }
+
+        var selectedRes by remember { mutableStateOf("1080p") }
+        var selectedFps by remember { mutableStateOf(60) }
+        var selectedBitrateMbps by remember { mutableStateOf(6) }
+        var selectedPrivacy by remember { mutableStateOf("unlisted") }
+
+        var isOverlayOn by remember { mutableStateOf(false) }
+        var pendingRtmpsUrl by remember { mutableStateOf<String?>(null) }
+
+        var selectedMaskId by remember { mutableStateOf("none") }
+        var selectedMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
+        var calibrateTrigger by remember { mutableIntStateOf(0) }
+
+        val authClient = remember { Identity.getAuthorizationClient(this) }
+        val mediaProjectionManager = remember {
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        }
+
+        val canRevealKeys = showStreamKeysState && !isServiceLive
+        val keyTransformation = if (canRevealKeys) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation('*')
+        }
+
+        val micPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) {}
+
+        val cameraPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { results ->
+            if (results[Manifest.permission.CAMERA] == true) {
+                showFacecamState = true
+            }
+        }
+
+        val authLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { result ->
+            try {
+                val authResult = authClient.getAuthorizationResultFromIntent(result.data)
+                accessToken = authResult.accessToken
+                statusText = if (selectedAccount != null) {
+                    "Connected: ${selectedAccount?.name}"
+                } else {
+                    "YouTube Connected!"
+                }
+            } catch (e: Exception) {
+                statusText = "Auth cancelled: ${e.message}"
+            }
+        }
+
+        fun connectYouTube(account: Account? = selectedAccount) {
+            val builder = AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/youtube")))
+            if (account != null) {
+                builder.setAccount(account)
+            }
+
+            authClient.authorize(builder.build())
+                .addOnSuccessListener { result ->
+                    if (result.hasResolution()) {
+                        val pendingIntent = result.pendingIntent ?: return@addOnSuccessListener
+                        authLauncher.launch(
+                            IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                        )
+                    } else {
+                        accessToken = result.accessToken
+                        statusText = if (account != null) {
+                            "Connected: ${account.name}"
+                        } else {
+                            "YouTube Connected!"
+                        }
+                    }
+                }
+                .addOnFailureListener { e ->
+                    statusText = "Sign-in failed: ${e.message}"
+                }
+        }
+
+        val accountPickerLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val accountName = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+                if (accountName != null) {
+                    val account = Account(accountName, "com.google")
+                    selectedAccount = account
+                    accessToken = null
+                    statusText = "Selected: $accountName"
+                    connectYouTube(account)
+                }
+            }
+        }
+
+        fun switchYouTubeAccount() {
+            val intent = AccountManager.newChooseAccountIntent(
+                selectedAccount,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            accountPickerLauncher.launch(intent)
+        }
+
+        val screenCaptureLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            val data = result.data
+            val rtmpsUrl = pendingRtmpsUrl
+            val svc = studioService
+
+            if (result.resultCode == RESULT_OK && data != null && rtmpsUrl != null && svc != null) {
+                val width = if (selectedRes == "1080p") 1920 else 1280
+                val height = if (selectedRes == "1080p") 1080 else 720
+                showStreamKeysState = false
+                enableStreamDnd()
+                svc.startScreenBroadcast(
+                    resultCode = result.resultCode,
+                    data = data,
+                    youtubeRtmpUrl = rtmpsUrl,
+                    width = width,
+                    height = height,
+                    fps = selectedFps,
+                    bitrateMbps = selectedBitrateMbps
+                )
+                isServiceLive = true
+                showControlsWhileLive = false
+                statusText = "Streaming to ${selectedPlatform.displayName}!"
+            } else {
+                statusText = "Screen capture permission cancelled"
+            }
+        }
+
+        fun ensureAudioPermissions() {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            if (!hasMic) {
+                val perms = buildList {
+                    add(Manifest.permission.RECORD_AUDIO)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        add(Manifest.permission.BLUETOOTH_CONNECT)
+                    }
+                }.toTypedArray()
+                micPermissionLauncher.launch(perms)
+            }
+        }
+
+        fun requestDndAccessIfNeeded() {
+            if (!notificationManager.isNotificationPolicyAccessGranted) {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                statusText = "Grant Do Not Disturb access to block popups/calls while live"
+            }
+        }
+
+        fun launchStreamToUrl(rtmpUrl: String) {
+            showStreamKeysState = false
+            val svc = studioService ?: return
+            if (streamMode == "PHONE_SCREEN") {
+                pendingRtmpsUrl = rtmpUrl
+                statusText = "Requesting screen capture..."
+                screenCaptureLauncher.launch(
+                    mediaProjectionManager.createScreenCaptureIntent()
+                )
+            } else {
+                val width = if (selectedRes == "1080p") 1920 else 1280
+                val height = if (selectedRes == "1080p") 1080 else 720
+                enableStreamDnd()
+                svc.startBroadcast(
+                    pcLocalStreamUrl = pcRtspUrl,
+                    youtubeRtmpUrl = rtmpUrl,
+                    width = width,
+                    height = height,
+                    fps = selectedFps,
+                    bitrateMbps = selectedBitrateMbps
+                )
+                isServiceLive = true
+                showControlsWhileLive = false
+                statusText = "Streaming PC video to ${selectedPlatform.displayName}!"
+            }
+        }
+
+        fun toggleFloatingOverlay() {
+            if (!Settings.canDrawOverlays(this)) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+                statusText = "Grant 'Display over other apps', then tap again"
+                return
+            }
+
+            val overlayIntent = Intent(this, OverlayService::class.java)
+            if (!isOverlayOn) {
+                startService(overlayIntent)
+                isOverlayOn = true
+            } else {
+                stopService(overlayIntent)
+                isOverlayOn = false
+            }
+        }
+
+        fun endActiveStream() {
+            studioService?.stopBroadcast()
+            isServiceLive = false
+            showControlsWhileLive = false
+            showStreamKeysState = false
+            restoreNotifications()
+            val token = accessToken
+            val bId = activeBroadcastId
+            if (selectedPlatform == StreamPlatform.YOUTUBE && token != null && bId != null) {
+                scope.launch {
+                    try {
+                        YouTubeLiveApi(token).endBroadcast(bId)
+                        statusText = "Stream ended on YouTube"
+                    } catch (e: Exception) {
+                        statusText = "Stopped locally (${e.message})"
+                    }
+                }
+            } else {
+                statusText = "Stream stopped"
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF101216))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Berserker Studio", style = MaterialTheme.typography.headlineSmall, color = Color.White)
+                Text("Status: $statusText", color = Color(0xFFB0B8C4))
+                Text("Encoder: $serviceStatus", color = if (isServiceLive) Color(0xFF4CAF50) else Color(0xFFFFB74D))
+                Text(
+                    "Active Mic: ${if (isMicMuted) "MUTED" else activeMicLabel}",
+                    color = if (isMicMuted) Color(0xFFFFB74D) else Color(0xFF4CAF50)
+                )
+
+                Text("Platform", color = Color(0xFFB0B8C4), style = MaterialTheme.typography.labelLarge)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    StreamPlatform.entries.forEach { platform ->
+                        FilterChip(
+                            selected = selectedPlatform == platform,
+                            onClick = {
+                                selectedPlatform = platform
+                                customServerUrl = platform.defaultIngestUrl
+                                showStreamKeysState = false
+                            },
+                            label = { Text(platform.displayName) }
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = streamMode == "PC_RTSP",
+                        onClick = { streamMode = "PC_RTSP" },
+                        label = { Text("PC RTSP") }
+                    )
+                    FilterChip(
+                        selected = streamMode == "PHONE_SCREEN",
+                        onClick = { streamMode = "PHONE_SCREEN" },
+                        label = { Text("Phone Screen") }
+                    )
+                }
+
+                if (streamMode == "PC_RTSP") {
+                    OutlinedTextField(
+                        value = pcRtspUrl,
+                        onValueChange = { pcRtspUrl = it },
+                        label = { Text("PC RTSP URL") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (selectedPlatform == StreamPlatform.YOUTUBE) {
+                    OutlinedTextField(
+                        value = streamTitle,
+                        onValueChange = { streamTitle = it },
+                        label = { Text("YouTube Stream Title") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = selectedPrivacy == "unlisted",
+                            onClick = { selectedPrivacy = "unlisted" },
+                            label = { Text("Unlisted") }
+                        )
+                        FilterChip(
+                            selected = selectedPrivacy == "public",
+                            onClick = { selectedPrivacy = "public" },
+                            label = { Text("Public") }
+                        )
+                        FilterChip(
+                            selected = selectedPrivacy == "private",
+                            onClick = { selectedPrivacy = "private" },
+                            label = { Text("Private") }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { connectYouTube() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (accessToken == null) "Connect YouTube" else "Reconnect")
+                        }
+                        OutlinedButton(
+                            onClick = { switchYouTubeAccount() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Switch Account")
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = customServerUrl,
+                        onValueChange = { customServerUrl = it },
+                        label = { Text("${selectedPlatform.displayName} Server URL (RTMP/RTMPS)") },
+                        placeholder = { Text("rtmp:// or rtmps://...") },
+                        visualTransformation = keyTransformation,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = streamKey,
+                        onValueChange = { streamKey = it },
+                        label = { Text("${selectedPlatform.displayName} Stream Key") },
+                        visualTransformation = keyTransformation,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            if (isServiceLive) {
+                                showStreamKeysState = false
+                                statusText = "Keys are locked while live to prevent leaks"
+                            } else {
+                                showStreamKeysState = !showStreamKeysState
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            when {
+                                isServiceLive -> "Keys Locked While Live"
+                                showStreamKeysState -> "Hide Keys (Mask with *)"
+                                else -> "Show Keys"
+                            }
+                        )
+                    }
+                }
+
+                // Stream Focus / Block Notifications & Popups Toggle
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Block Popups / Calls / Messages While Live",
+                        color = Color(0xFFB0B8C4),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = blockNotificationsWhileLive,
+                        onCheckedChange = { enabled ->
+                            blockNotificationsWhileLive = enabled
+                            if (enabled) requestDndAccessIfNeeded()
+                        }
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = selectedRes == "1080p",
+                        onClick = { selectedRes = "1080p"; selectedBitrateMbps = 6 },
+                        label = { Text("1080p") }
+                    )
+                    FilterChip(
+                        selected = selectedRes == "720p",
+                        onClick = { selectedRes = "720p"; selectedBitrateMbps = 4 },
+                        label = { Text("720p") }
+                    )
+                    FilterChip(
+                        selected = selectedFps == 60,
+                        onClick = { selectedFps = 60 },
+                        label = { Text("60 FPS") }
+                    )
+                    FilterChip(
+                        selected = selectedFps == 30,
+                        onClick = { selectedFps = 30 },
+                        label = { Text("30 FPS") }
+                    )
+                }
+
+                if (!isServiceLive) {
+                    val canGoLive = if (selectedPlatform == StreamPlatform.YOUTUBE) {
+                        accessToken != null
+                    } else {
+                        streamKey.isNotBlank() &&
+                                (customServerUrl.isNotBlank() || selectedPlatform.defaultIngestUrl.isNotBlank())
+                    }
+
+                    Button(
+                        onClick = {
+                            showStreamKeysState = false
+                            ensureAudioPermissions()
+                            if (blockNotificationsWhileLive && !notificationManager.isNotificationPolicyAccessGranted) {
+                                requestDndAccessIfNeeded()
+                                return@Button
+                            }
+                            if (selectedPlatform == StreamPlatform.YOUTUBE) {
+                                val token = accessToken
+                                if (token == null || studioService == null) {
+                                    statusText = "Connect YouTube first"
+                                    return@Button
+                                }
+                                statusText = "Creating YouTube broadcast..."
+                                scope.launch {
+                                    try {
+                                        val api = YouTubeLiveApi(token)
+                                        val res = api.createAndBindBroadcast(
+                                            title = streamTitle,
+                                            description = "Playing live via Berserker Studio!",
+                                            privacyStatus = selectedPrivacy,
+                                            resolution = selectedRes,
+                                            frameRate = "${selectedFps}fps"
+                                        )
+                                        activeBroadcastId = res.broadcastId
+                                        launchStreamToUrl(res.rtmpsIngestUrl)
+                                    } catch (e: Exception) {
+                                        statusText = "Error: ${e.message}"
+                                    }
+                                }
+                            } else {
+                                val targetUrl = selectedPlatform.buildIngestUrl(customServerUrl, streamKey)
+                                launchStreamToUrl(targetUrl)
+                            }
+                        },
+                        enabled = canGoLive,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Go Live → ${selectedPlatform.displayName}")
+                    }
+                } else {
+                    Button(
+                        onClick = { endActiveStream() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("End Stream")
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (!showFacecamState) {
+                                val perms = buildList {
+                                    add(Manifest.permission.CAMERA)
+                                    add(Manifest.permission.RECORD_AUDIO)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        add(Manifest.permission.BLUETOOTH_CONNECT)
+                                    }
+                                }.toTypedArray()
+                                cameraPermissionLauncher.launch(perms)
+                            } else {
+                                showFacecamState = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (showFacecamState) "Hide Cam" else "Show Cam")
+                    }
+
+                    OutlinedButton(
+                        onClick = { useFrontCameraState = !useFrontCameraState },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (useFrontCameraState) "Back Cam" else "Front Cam")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val svc = studioService
+                            if (svc != null) {
+                                isMicMuted = svc.toggleMute()
+                            } else {
+                                isMicMuted = !isMicMuted
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isMicMuted) "Unmute" else "Mute")
+                    }
+                }
+
+                Text("Cartoon Face Mask", color = Color(0xFFB0B8C4), style = MaterialTheme.typography.labelLarge)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    FaceMaskManager.catalog.forEach { mask ->
+                        FilterChip(
+                            selected = selectedMaskId == mask.id,
+                            onClick = {
+                                if (mask.id == "none") {
+                                    selectedMaskId = "none"
+                                    selectedMaskBitmap = null
+                                } else {
+                                    selectedMaskId = mask.id
+                                    selectedMaskBitmap = FaceMaskManager.loadBitmap(this@MainActivity, mask.id)
+                                    statusText = "${mask.name} applied!"
+                                }
+                            },
+                            label = { Text(mask.name) }
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (!showFacecamState) {
+                            statusText = "Tap Show Cam first, then look at camera and tap Calibrate Face Lock"
+                        } else {
+                            calibrateTrigger++
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Calibrate Face Lock")
+                }
+
+                OutlinedButton(
+                    onClick = { toggleFloatingOverlay() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isOverlayOn) "Hide Floating Overlay" else "Show Floating Overlay Over Apps")
+                }
+
+                if (isServiceLive && showControlsWhileLive) {
+                    OutlinedButton(
+                        onClick = { showControlsWhileLive = false },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Hide Controls (Show Black Privacy Shield)")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(80.dp))
+            }
+
+            if (showFacecamState) {
+                FacecamOverlay(
+                    useFrontCamera = useFrontCameraState,
+                    maskBitmap = selectedMaskBitmap,
+                    calibrateTrigger = calibrateTrigger,
+                    onCalibrationResult = { msg -> statusText = msg },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                )
+            }
+
+            if (isServiceLive && !showControlsWhileLive) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(
+                            text = "● LIVE — Privacy Shield Active",
+                            color = Color(0xFF4CAF50),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Berserker Studio is blacked out on stream.\nSwitch to your game now.",
+                            color = Color(0xFF8A94A6),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        OutlinedButton(onClick = { showControlsWhileLive = true }) {
+                            Text("Show Controls (Hidden on Stream)")
+                        }
+                        Button(
+                            onClick = { endActiveStream() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+                        ) {
+                            Text("End Stream")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
