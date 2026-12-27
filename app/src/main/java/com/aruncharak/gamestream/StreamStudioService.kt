@@ -1,5 +1,5 @@
 package com.aruncharak.gamestream
-import android.media.AudioManager
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,11 +7,13 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.library.generic.GenericStream
 
 class StreamStudioService : Service(), ConnectChecker {
@@ -53,16 +55,33 @@ class StreamStudioService : Service(), ConnectChecker {
         return START_STICKY
     }
 
-    fun toggleMute(): Boolean {
-        isMicMuted = !isMicMuted
+    private fun applyMuteState() {
+        val micSource = genericStream?.audioSource as? MicrophoneSource
+        if (isMicMuted) {
+            micSource?.mute()
+        } else {
+            micSource?.unMute()
+        }
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         audioManager.isMicrophoneMute = isMicMuted
+    }
+
+    fun reapplyMuteState() {
+        applyMuteState()
+    }
+
+    fun toggleMute(): Boolean {
+        isMicMuted = !isMicMuted
+        applyMuteState()
         onMuteChanged?.invoke(isMicMuted)
-        onStatusChanged?.invoke(
-            if (isMicMuted) "LIVE [$currentModeLabel] • MIC MUTED"
-            else if (isLive) "LIVE [$currentModeLabel]"
-            else "Offline"
-        )
+        val status = when {
+            isLive && isMicMuted -> "LIVE [$currentModeLabel] • MIC MUTED"
+            isLive -> "LIVE [$currentModeLabel]"
+            isMicMuted -> "Offline • MIC MUTED"
+            else -> "Offline"
+        }
+        updateServiceNotification(status)
+        onStatusChanged?.invoke(status)
         return isMicMuted
     }
 
@@ -75,9 +94,9 @@ class StreamStudioService : Service(), ConnectChecker {
         bitrateMbps: Int
     ) {
         currentModeLabel = "PC RTSP"
-        isLive = true
-        updateServiceNotification("LIVE [$currentModeLabel]")
-        onStatusChanged?.invoke("LIVE [$currentModeLabel]")
+        updateServiceNotification("Connecting [$currentModeLabel]...")
+        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+        applyMuteState()
         // Keep your existing RootEncoder PC RTSP source setup here if customized
         genericStream?.startStream(youtubeRtmpUrl)
     }
@@ -92,9 +111,9 @@ class StreamStudioService : Service(), ConnectChecker {
         bitrateMbps: Int
     ) {
         currentModeLabel = "Phone Screen"
-        isLive = true
-        updateServiceNotification("LIVE [$currentModeLabel]")
-        onStatusChanged?.invoke("LIVE [$currentModeLabel]")
+        updateServiceNotification("Connecting [$currentModeLabel]...")
+        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+        applyMuteState()
         // Keep your existing RootEncoder MediaProjection source setup here if customized
         genericStream?.startStream(youtubeRtmpUrl)
     }
@@ -109,8 +128,9 @@ class StreamStudioService : Service(), ConnectChecker {
         val wasLive = isLive
         isLive = false
         currentModeLabel = "Offline"
-        updateServiceNotification("Offline")
-        onStatusChanged?.invoke(if (reason != null) "Offline ($reason)" else "Offline")
+        val status = if (reason != null) "Offline ($reason)" else "Offline"
+        updateServiceNotification(status)
+        onStatusChanged?.invoke(status)
 
         if (wasLive && reason != null) {
             sendDisconnectAlert(reason)
@@ -118,24 +138,24 @@ class StreamStudioService : Service(), ConnectChecker {
         }
     }
 
-    // --- ConnectChecker callbacks (catches long-stream drops, network loss, auth expiry) ---
+    // --- ConnectChecker callbacks ---
     override fun onConnectionStarted(url: String) {
         onStatusChanged?.invoke("Connecting...")
     }
 
     override fun onConnectionSuccess() {
         isLive = true
-        updateServiceNotification("LIVE [$currentModeLabel]")
-        onStatusChanged?.invoke("LIVE [$currentModeLabel]")
+        applyMuteState() // Re-enforce mute after encoder starts
+        val status = if (isMicMuted) "LIVE [$currentModeLabel] • MIC MUTED" else "LIVE [$currentModeLabel]"
+        updateServiceNotification(status)
+        onStatusChanged?.invoke(status)
     }
 
     override fun onConnectionFailed(reason: String) {
         stopBroadcast("Connection failed: $reason")
     }
 
-    override fun onNewBitrate(bitrate: Long) {
-        // Optional hook for future bitrate monitoring
-    }
+    override fun onNewBitrate(bitrate: Long) {}
 
     override fun onDisconnect() {
         if (isLive) {

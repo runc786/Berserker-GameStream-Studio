@@ -20,6 +20,22 @@ class YouTubeLiveApi(private val accessToken: String) {
         val streamKey: String
     )
 
+    suspend fun getChannelName(): String? = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) return@withContext null
+            val items = JSONObject(text).optJSONArray("items") ?: return@withContext null
+            if (items.length() == 0) return@withContext null
+            items.getJSONObject(0).getJSONObject("snippet").optString("title")
+        }
+    }
+
     suspend fun createAndBindBroadcast(
         title: String,
         description: String,

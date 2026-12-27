@@ -40,6 +40,7 @@ class OverlayService : Service() {
         const val ACTION_TOGGLE_CAM = "com.aruncharak.gamestream.TOGGLE_CAM"
         const val ACTION_FLIP_CAM = "com.aruncharak.gamestream.FLIP_CAM"
         const val ACTION_STOP_STREAM = "com.aruncharak.gamestream.STOP_STREAM"
+        const val ACTION_OVERLAY_CLOSED = "com.aruncharak.gamestream.OVERLAY_CLOSED"
     }
 
     private val syncRunnable = object : Runnable {
@@ -146,7 +147,6 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            // FLAG_SECURE hides the floating pill from MediaProjection stream capture & screenshots
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_SECURE,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -234,6 +234,7 @@ class OverlayService : Service() {
         }
         rootView?.let { windowManager.removeView(it) }
         rootView = null
+        sendBroadcast(Intent(ACTION_OVERLAY_CLOSED).setPackage(packageName))
         super.onDestroy()
     }
 

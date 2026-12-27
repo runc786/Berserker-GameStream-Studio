@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
     private var serviceStatus by mutableStateOf("Offline")
     private var isServiceLive by mutableStateOf(false)
     private var isMicMuted by mutableStateOf(false)
+    private var isOverlayOn by mutableStateOf(false)
 
     private var showFacecamState by mutableStateOf(false)
     private var useFrontCameraState by mutableStateOf(true)
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
             when (intent?.action) {
                 OverlayService.ACTION_TOGGLE_CAM -> showFacecamState = !showFacecamState
                 OverlayService.ACTION_FLIP_CAM -> useFrontCameraState = !useFrontCameraState
+                OverlayService.ACTION_OVERLAY_CLOSED -> isOverlayOn = false
                 OverlayService.ACTION_STOP_STREAM -> {
                     isServiceLive = false
                     showControlsWhileLive = false
@@ -123,7 +125,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Blocks MediaProjection, screenshots, and recordings from capturing your stream key or personal info
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         audioRouter = AudioRouter(this) { label ->
             activeMicLabel = label
+            studioService?.reapplyMuteState()
         }
 
         val intent = Intent(this, StreamStudioService::class.java)
@@ -141,6 +143,7 @@ class MainActivity : ComponentActivity() {
             addAction(OverlayService.ACTION_TOGGLE_CAM)
             addAction(OverlayService.ACTION_FLIP_CAM)
             addAction(OverlayService.ACTION_STOP_STREAM)
+            addAction(OverlayService.ACTION_OVERLAY_CLOSED)
         }
         ContextCompat.registerReceiver(
             this,
@@ -215,11 +218,12 @@ class MainActivity : ComponentActivity() {
         var selectedBitrateMbps by remember { mutableStateOf(6) }
         var selectedPrivacy by remember { mutableStateOf("unlisted") }
 
-        var isOverlayOn by remember { mutableStateOf(false) }
         var pendingRtmpsUrl by remember { mutableStateOf<String?>(null) }
 
         var selectedMaskId by remember { mutableStateOf("none") }
         var selectedMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
+        var maskScale by remember { mutableFloatStateOf(1.25f) }
+        var maskOffsetY by remember { mutableFloatStateOf(-0.03f) }
         var calibrateTrigger by remember { mutableIntStateOf(0) }
 
         val authClient = remember { Identity.getAuthorizationClient(this) }
@@ -232,6 +236,17 @@ class MainActivity : ComponentActivity() {
             VisualTransformation.None
         } else {
             PasswordVisualTransformation('*')
+        }
+
+        fun fetchAndShowChannel(token: String) {
+            scope.launch {
+                val channelName = YouTubeLiveApi(token).getChannelName()
+                statusText = if (!channelName.isNullOrBlank()) {
+                    "Connected: $channelName"
+                } else {
+                    "Connected: ${selectedAccount?.name ?: "YouTube"}"
+                }
+            }
         }
 
         val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -251,11 +266,12 @@ class MainActivity : ComponentActivity() {
         ) { result ->
             try {
                 val authResult = authClient.getAuthorizationResultFromIntent(result.data)
-                accessToken = authResult.accessToken
-                statusText = if (selectedAccount != null) {
-                    "Connected: ${selectedAccount?.name}"
+                val token = authResult.accessToken
+                accessToken = token
+                if (token != null) {
+                    fetchAndShowChannel(token)
                 } else {
-                    "YouTube Connected!"
+                    statusText = "YouTube Connected!"
                 }
             } catch (e: Exception) {
                 statusText = "Auth cancelled: ${e.message}"
@@ -277,11 +293,12 @@ class MainActivity : ComponentActivity() {
                             IntentSenderRequest.Builder(pendingIntent.intentSender).build()
                         )
                     } else {
-                        accessToken = result.accessToken
-                        statusText = if (account != null) {
-                            "Connected: ${account.name}"
+                        val token = result.accessToken
+                        accessToken = token
+                        if (token != null) {
+                            fetchAndShowChannel(token)
                         } else {
-                            "YouTube Connected!"
+                            statusText = "YouTube Connected!"
                         }
                     }
                 }
@@ -339,9 +356,8 @@ class MainActivity : ComponentActivity() {
                     fps = selectedFps,
                     bitrateMbps = selectedBitrateMbps
                 )
-                isServiceLive = true
                 showControlsWhileLive = false
-                statusText = "Streaming to ${selectedPlatform.displayName}!"
+                statusText = "Connecting to ${selectedPlatform.displayName}..."
             } else {
                 statusText = "Screen capture permission cancelled"
             }
@@ -391,9 +407,8 @@ class MainActivity : ComponentActivity() {
                     fps = selectedFps,
                     bitrateMbps = selectedBitrateMbps
                 )
-                isServiceLive = true
                 showControlsWhileLive = false
-                statusText = "Streaming PC video to ${selectedPlatform.displayName}!"
+                statusText = "Connecting PC video to ${selectedPlatform.displayName}..."
             }
         }
 
@@ -579,7 +594,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Stream Focus / Block Notifications & Popups Toggle
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -748,6 +762,30 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                if (selectedMaskId != "none") {
+                    Text(
+                        "Mask Size: ${(maskScale * 100).toInt()}%",
+                        color = Color(0xFFB0B8C4),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Slider(
+                        value = maskScale,
+                        onValueChange = { maskScale = it },
+                        valueRange = 0.7f..2.0f
+                    )
+
+                    Text(
+                        "Mask Vertical Position",
+                        color = Color(0xFFB0B8C4),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Slider(
+                        value = maskOffsetY,
+                        onValueChange = { maskOffsetY = it },
+                        valueRange = -0.25f..0.25f
+                    )
+                }
+
                 OutlinedButton(
                     onClick = {
                         if (!showFacecamState) {
@@ -784,6 +822,8 @@ class MainActivity : ComponentActivity() {
                 FacecamOverlay(
                     useFrontCamera = useFrontCameraState,
                     maskBitmap = selectedMaskBitmap,
+                    maskScale = maskScale,
+                    maskOffsetY = maskOffsetY,
                     calibrateTrigger = calibrateTrigger,
                     onCalibrationResult = { msg -> statusText = msg },
                     modifier = Modifier
