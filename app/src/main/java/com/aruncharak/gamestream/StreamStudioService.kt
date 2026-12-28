@@ -1,25 +1,33 @@
 package com.aruncharak.gamestream
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
+import com.pedro.encoder.input.sources.video.NoVideoSource
+import com.pedro.encoder.input.sources.video.ScreenSource
 import com.pedro.library.generic.GenericStream
+import com.pedro.library.util.BitrateAdapter
 
 class StreamStudioService : Service(), ConnectChecker {
 
     private val binder = LocalBinder()
     private var genericStream: GenericStream? = null
+    private var bitrateAdapter: BitrateAdapter? = null
 
     var isLive: Boolean = false
         private set
@@ -27,9 +35,12 @@ class StreamStudioService : Service(), ConnectChecker {
         private set
     var currentModeLabel: String = "Offline"
         private set
+    var currentBitrateKbps: Int = 0
+        private set
 
     var onStatusChanged: ((String) -> Unit)? = null
     var onMuteChanged: ((Boolean) -> Unit)? = null
+    var onBitrateChanged: ((Int) -> Unit)? = null
     var onStreamEndedUnexpectedly: ((String) -> Unit)? = null
 
     companion object {
@@ -37,6 +48,7 @@ class StreamStudioService : Service(), ConnectChecker {
         private const val CHANNEL_ALERTS = "berserker_stream_alerts"
         private const val NOTIF_SERVICE_ID = 1001
         private const val NOTIF_ALERT_ID = 1002
+        private const val MIN_VIDEO_BITRATE_BPS = 800_000 // 800 kbps floor to prevent freezing
     }
 
     inner class LocalBinder : Binder() {
@@ -46,7 +58,61 @@ class StreamStudioService : Service(), ConnectChecker {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
-        startForeground(NOTIF_SERVICE_ID, buildServiceNotification("Ready to stream"))
+        // Never call startForeground() here — Android 14+ crashes if permissions aren't granted yet
+    }
+
+    private fun initGenericStream() {
+        if (genericStream == null) {
+            genericStream = GenericStream(baseContext, this, NoVideoSource(), MicrophoneSource()).apply {
+                getGlInterface().setForceRender(true, 15)
+            }
+        }
+    }
+
+    private fun setupAutoBitrate(maxBitrateBps: Int) {
+        bitrateAdapter = BitrateAdapter { adaptedBitrate ->
+            val clamped = adaptedBitrate.coerceIn(MIN_VIDEO_BITRATE_BPS, maxBitrateBps)
+            genericStream?.setVideoBitrateOnFly(clamped)
+            currentBitrateKbps = clamped / 1000
+            onBitrateChanged?.invoke(currentBitrateKbps)
+        }.apply {
+            setMaxBitrate(maxBitrateBps)
+        }
+    }
+
+    private fun startForegroundSafe(text: String, withMediaProjection: Boolean) {
+        val notification = buildServiceNotification(text)
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                var type = 0
+                if (withMediaProjection) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                if (hasMicPerm) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (type != 0) {
+                    startForeground(NOTIF_SERVICE_ID, notification, type)
+                } else {
+                    startForeground(NOTIF_SERVICE_ID, notification)
+                }
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && withMediaProjection -> {
+                startForeground(
+                    NOTIF_SERVICE_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            }
+            else -> {
+                startForeground(NOTIF_SERVICE_ID, notification)
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -62,7 +128,7 @@ class StreamStudioService : Service(), ConnectChecker {
         } else {
             micSource?.unMute()
         }
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         audioManager.isMicrophoneMute = isMicMuted
     }
 
@@ -80,11 +146,12 @@ class StreamStudioService : Service(), ConnectChecker {
             isMicMuted -> "Offline • MIC MUTED"
             else -> "Offline"
         }
-        updateServiceNotification(status)
+        if (isLive) updateServiceNotification(status)
         onStatusChanged?.invoke(status)
         return isMicMuted
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun startBroadcast(
         pcLocalStreamUrl: String,
         youtubeRtmpUrl: String,
@@ -93,12 +160,40 @@ class StreamStudioService : Service(), ConnectChecker {
         fps: Int,
         bitrateMbps: Int
     ) {
+        initGenericStream()
+        val stream = genericStream ?: return
         currentModeLabel = "PC RTSP"
-        updateServiceNotification("Connecting [$currentModeLabel]...")
-        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
-        applyMuteState()
-        // Keep your existing RootEncoder PC RTSP source setup here if customized
-        genericStream?.startStream(youtubeRtmpUrl)
+
+        try {
+            startForegroundSafe("Connecting [$currentModeLabel]...", withMediaProjection = false)
+
+            if (stream.isStreaming) stream.stopStream()
+            val maxBitrateBps = bitrateMbps * 1_000_000
+            val prepared = stream.prepareVideo(
+                width = width,
+                height = height,
+                bitrate = maxBitrateBps,
+                fps = fps,
+                rotation = 0
+            ) && stream.prepareAudio(
+                sampleRate = 44100,
+                isStereo = true,
+                bitrate = 128 * 1000
+            )
+
+            if (!prepared) {
+                stopBroadcast("Encoder prepare failed")
+                return
+            }
+
+            setupAutoBitrate(maxBitrateBps)
+            isLive = true
+            applyMuteState()
+            onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+            stream.startStream(youtubeRtmpUrl)
+        } catch (e: Exception) {
+            stopBroadcast("Start error: ${e.message}")
+        }
     }
 
     fun startScreenBroadcast(
@@ -110,12 +205,51 @@ class StreamStudioService : Service(), ConnectChecker {
         fps: Int,
         bitrateMbps: Int
     ) {
+        initGenericStream()
+        val stream = genericStream ?: return
         currentModeLabel = "Phone Screen"
-        updateServiceNotification("Connecting [$currentModeLabel]...")
-        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
-        applyMuteState()
-        // Keep your existing RootEncoder MediaProjection source setup here if customized
-        genericStream?.startStream(youtubeRtmpUrl)
+
+        try {
+            startForegroundSafe("Connecting [$currentModeLabel]...", withMediaProjection = true)
+
+            if (stream.isStreaming) stream.stopStream()
+
+            val mpManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val mediaProjection = mpManager.getMediaProjection(resultCode, data)
+            if (mediaProjection == null) {
+                stopBroadcast("MediaProjection permission denied")
+                return
+            }
+
+            val screenSource = ScreenSource(this, mediaProjection)
+            stream.changeVideoSource(screenSource)
+
+            val maxBitrateBps = bitrateMbps * 1_000_000
+            val prepared = stream.prepareVideo(
+                width = width,
+                height = height,
+                bitrate = maxBitrateBps,
+                fps = fps,
+                rotation = 0
+            ) && stream.prepareAudio(
+                sampleRate = 44100,
+                isStereo = true,
+                bitrate = 128 * 1000
+            )
+
+            if (!prepared) {
+                stopBroadcast("Screen encoder prepare failed")
+                return
+            }
+
+            setupAutoBitrate(maxBitrateBps)
+            isLive = true
+            applyMuteState()
+            onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+            stream.startStream(youtubeRtmpUrl)
+        } catch (e: Exception) {
+            stopBroadcast("Screen start error: ${e.message}")
+        }
     }
 
     fun stopBroadcast(reason: String? = null) {
@@ -125,11 +259,15 @@ class StreamStudioService : Service(), ConnectChecker {
             }
         } catch (_: Exception) {
         }
+        bitrateAdapter = null
+        currentBitrateKbps = 0
+        onBitrateChanged?.invoke(0)
+
         val wasLive = isLive
         isLive = false
         currentModeLabel = "Offline"
         val status = if (reason != null) "Offline ($reason)" else "Offline"
-        updateServiceNotification(status)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         onStatusChanged?.invoke(status)
 
         if (wasLive && reason != null) {
@@ -140,12 +278,12 @@ class StreamStudioService : Service(), ConnectChecker {
 
     // --- ConnectChecker callbacks ---
     override fun onConnectionStarted(url: String) {
-        onStatusChanged?.invoke("Connecting...")
+        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
     }
 
     override fun onConnectionSuccess() {
         isLive = true
-        applyMuteState() // Re-enforce mute after encoder starts
+        applyMuteState()
         val status = if (isMicMuted) "LIVE [$currentModeLabel] • MIC MUTED" else "LIVE [$currentModeLabel]"
         updateServiceNotification(status)
         onStatusChanged?.invoke(status)
@@ -155,7 +293,9 @@ class StreamStudioService : Service(), ConnectChecker {
         stopBroadcast("Connection failed: $reason")
     }
 
-    override fun onNewBitrate(bitrate: Long) {}
+    override fun onNewBitrate(bitrate: Long) {
+        bitrateAdapter?.adaptBitrate(bitrate)
+    }
 
     override fun onDisconnect() {
         if (isLive) {
@@ -171,25 +311,23 @@ class StreamStudioService : Service(), ConnectChecker {
 
     // --- Notifications ---
     private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
-            val serviceChannel = NotificationChannel(
-                CHANNEL_SERVICE,
-                "Berserker Studio Service",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            nm.createNotificationChannel(serviceChannel)
+        val serviceChannel = NotificationChannel(
+            CHANNEL_SERVICE,
+            "Berserker Studio Service",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        nm.createNotificationChannel(serviceChannel)
 
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERTS,
-                "Stream Disconnect Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                enableVibration(true)
-            }
-            nm.createNotificationChannel(alertChannel)
+        val alertChannel = NotificationChannel(
+            CHANNEL_ALERTS,
+            "Stream Disconnect Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            enableVibration(true)
         }
+        nm.createNotificationChannel(alertChannel)
     }
 
     private fun buildServiceNotification(text: String): Notification {
@@ -209,7 +347,7 @@ class StreamStudioService : Service(), ConnectChecker {
     }
 
     private fun updateServiceNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(text))
     }
 
@@ -230,12 +368,14 @@ class StreamStudioService : Service(), ConnectChecker {
             .setContentIntent(openIntent)
             .build()
 
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ALERT_ID, alert)
     }
 
     override fun onDestroy() {
         stopBroadcast()
+        genericStream?.release()
+        genericStream = null
         super.onDestroy()
     }
 }

@@ -56,12 +56,13 @@ class MainActivity : ComponentActivity() {
     private var isServiceLive by mutableStateOf(false)
     private var isMicMuted by mutableStateOf(false)
     private var isOverlayOn by mutableStateOf(false)
+    private var liveBitrateKbps by mutableIntStateOf(0)
 
     private var showFacecamState by mutableStateOf(false)
     private var useFrontCameraState by mutableStateOf(true)
     private var showControlsWhileLive by mutableStateOf(false)
     private var showStreamKeysState by mutableStateOf(false)
-    private var blockNotificationsWhileLive by mutableStateOf(true)
+    private var blockNotificationsWhileLive by mutableStateOf(false)
 
     private val overlayActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -71,6 +72,7 @@ class MainActivity : ComponentActivity() {
                 OverlayService.ACTION_OVERLAY_CLOSED -> isOverlayOn = false
                 OverlayService.ACTION_STOP_STREAM -> {
                     isServiceLive = false
+                    liveBitrateKbps = 0
                     showControlsWhileLive = false
                     showStreamKeysState = false
                     serviceStatus = "Offline"
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
             isServiceBound = true
             isServiceLive = svc.isLive
             isMicMuted = svc.isMicMuted
+            liveBitrateKbps = svc.currentBitrateKbps
             if (svc.isLive) {
                 showStreamKeysState = false
             }
@@ -99,6 +102,7 @@ class MainActivity : ComponentActivity() {
                         showStreamKeysState = false
                     } else {
                         showControlsWhileLive = false
+                        liveBitrateKbps = 0
                         restoreNotifications()
                     }
                 }
@@ -106,9 +110,13 @@ class MainActivity : ComponentActivity() {
             svc.onMuteChanged = { muted ->
                 runOnUiThread { isMicMuted = muted }
             }
+            svc.onBitrateChanged = { kbps ->
+                runOnUiThread { liveBitrateKbps = kbps }
+            }
             svc.onStreamEndedUnexpectedly = { reason ->
                 runOnUiThread {
                     isServiceLive = false
+                    liveBitrateKbps = 0
                     showControlsWhileLive = false
                     serviceStatus = "ALERT: $reason"
                     restoreNotifications()
@@ -130,14 +138,14 @@ class MainActivity : ComponentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
 
-        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         audioRouter = AudioRouter(this) { label ->
             activeMicLabel = label
             studioService?.reapplyMuteState()
         }
 
         val intent = Intent(this, StreamStudioService::class.java)
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        bindService(intent, connection, BIND_AUTO_CREATE)
 
         val filter = IntentFilter().apply {
             addAction(OverlayService.ACTION_TOGGLE_CAM)
@@ -157,6 +165,23 @@ class MainActivity : ComponentActivity() {
                 BerserkerHomeScreen(activeMicLabel = activeMicLabel)
             }
         }
+    }
+
+    private fun requiredRuntimePermissions(): Array<String> = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }.toTypedArray()
+
+    private fun hasCoreStreamPermissions(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun enableStreamDnd() {
@@ -228,7 +253,7 @@ class MainActivity : ComponentActivity() {
 
         val authClient = remember { Identity.getAuthorizationClient(this) }
         val mediaProjectionManager = remember {
-            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         }
 
         val canRevealKeys = showStreamKeysState && !isServiceLive
@@ -249,9 +274,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val micPermissionLauncher = rememberLauncherForActivityResult(
+        val corePermissionsLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
-        ) {}
+        ) { results ->
+            if (results[Manifest.permission.RECORD_AUDIO] == true) {
+                statusText = "Permissions granted — ready to stream"
+            } else {
+                statusText = "Microphone permission is required to stream"
+            }
+        }
+
+        // Request core permissions cleanly on first launch
+        LaunchedEffect(Unit) {
+            val missing = requiredRuntimePermissions().filter {
+                ContextCompat.checkSelfPermission(this@MainActivity, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isNotEmpty()) {
+                corePermissionsLauncher.launch(missing.toTypedArray())
+            }
+        }
 
         val cameraPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
@@ -356,26 +397,11 @@ class MainActivity : ComponentActivity() {
                     fps = selectedFps,
                     bitrateMbps = selectedBitrateMbps
                 )
+                isServiceLive = svc.isLive
                 showControlsWhileLive = false
-                statusText = "Connecting to ${selectedPlatform.displayName}..."
+                statusText = "Streaming to ${selectedPlatform.displayName}!"
             } else {
                 statusText = "Screen capture permission cancelled"
-            }
-        }
-
-        fun ensureAudioPermissions() {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-
-            if (!hasMic) {
-                val perms = buildList {
-                    add(Manifest.permission.RECORD_AUDIO)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        add(Manifest.permission.BLUETOOTH_CONNECT)
-                    }
-                }.toTypedArray()
-                micPermissionLauncher.launch(perms)
             }
         }
 
@@ -407,8 +433,9 @@ class MainActivity : ComponentActivity() {
                     fps = selectedFps,
                     bitrateMbps = selectedBitrateMbps
                 )
+                isServiceLive = svc.isLive
                 showControlsWhileLive = false
-                statusText = "Connecting PC video to ${selectedPlatform.displayName}..."
+                statusText = "Streaming PC video to ${selectedPlatform.displayName}!"
             }
         }
 
@@ -436,6 +463,7 @@ class MainActivity : ComponentActivity() {
         fun endActiveStream() {
             studioService?.stopBroadcast()
             isServiceLive = false
+            liveBitrateKbps = 0
             showControlsWhileLive = false
             showStreamKeysState = false
             restoreNotifications()
@@ -470,6 +498,12 @@ class MainActivity : ComponentActivity() {
                 Text("Berserker Studio", style = MaterialTheme.typography.headlineSmall, color = Color.White)
                 Text("Status: $statusText", color = Color(0xFFB0B8C4))
                 Text("Encoder: $serviceStatus", color = if (isServiceLive) Color(0xFF4CAF50) else Color(0xFFFFB74D))
+                if (isServiceLive && liveBitrateKbps > 0) {
+                    Text(
+                        "Auto Bitrate: ${"%.1f".format(liveBitrateKbps / 1000f)} Mbps (Max $selectedBitrateMbps Mbps)",
+                        color = Color(0xFF00E5FF)
+                    )
+                }
                 Text(
                     "Active Mic: ${if (isMicMuted) "MUTED" else activeMicLabel}",
                     color = if (isMicMuted) Color(0xFFFFB74D) else Color(0xFF4CAF50)
@@ -618,12 +652,12 @@ class MainActivity : ComponentActivity() {
                     FilterChip(
                         selected = selectedRes == "1080p",
                         onClick = { selectedRes = "1080p"; selectedBitrateMbps = 6 },
-                        label = { Text("1080p") }
+                        label = { Text("1080p (Auto)") }
                     )
                     FilterChip(
                         selected = selectedRes == "720p",
                         onClick = { selectedRes = "720p"; selectedBitrateMbps = 4 },
-                        label = { Text("720p") }
+                        label = { Text("720p (Auto)") }
                     )
                     FilterChip(
                         selected = selectedFps == 60,
@@ -648,9 +682,9 @@ class MainActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             showStreamKeysState = false
-                            ensureAudioPermissions()
-                            if (blockNotificationsWhileLive && !notificationManager.isNotificationPolicyAccessGranted) {
-                                requestDndAccessIfNeeded()
+                            if (!hasCoreStreamPermissions()) {
+                                corePermissionsLauncher.launch(requiredRuntimePermissions())
+                                statusText = "Grant Microphone permission, then tap Go Live again"
                                 return@Button
                             }
                             if (selectedPlatform == StreamPlatform.YOUTUBE) {
@@ -702,10 +736,7 @@ class MainActivity : ComponentActivity() {
                             if (!showFacecamState) {
                                 val perms = buildList {
                                     add(Manifest.permission.CAMERA)
-                                    add(Manifest.permission.RECORD_AUDIO)
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                        add(Manifest.permission.BLUETOOTH_CONNECT)
-                                    }
+                                    addAll(requiredRuntimePermissions())
                                 }.toTypedArray()
                                 cameraPermissionLauncher.launch(perms)
                             } else {
@@ -849,6 +880,13 @@ class MainActivity : ComponentActivity() {
                             color = Color(0xFF4CAF50),
                             style = MaterialTheme.typography.titleMedium
                         )
+                        if (liveBitrateKbps > 0) {
+                            Text(
+                                text = "Auto Bitrate: ${"%.1f".format(liveBitrateKbps / 1000f)} Mbps",
+                                color = Color(0xFF00E5FF),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                         Text(
                             text = "Berserker Studio is blacked out on stream.\nSwitch to your game now.",
                             color = Color(0xFF8A94A6),
