@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
@@ -17,23 +19,34 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.input.sources.audio.InternalAudioSource
 import com.pedro.encoder.input.sources.audio.MicrophoneSource
+import com.pedro.encoder.input.sources.audio.MixAudioSource
 import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.encoder.input.sources.video.ScreenSource
 import com.pedro.library.generic.GenericStream
 import com.pedro.library.util.BitrateAdapter
+
+enum class AudioCaptureMode(val displayName: String) {
+    MIX("Game + Mic"),
+    GAME_ONLY("Game Only"),
+    MIC_ONLY("Mic Only")
+}
 
 class StreamStudioService : Service(), ConnectChecker {
 
     private val binder = LocalBinder()
     private var genericStream: GenericStream? = null
     private var bitrateAdapter: BitrateAdapter? = null
+    private var activeMediaProjection: MediaProjection? = null
 
     var isLive: Boolean = false
         private set
     var isMicMuted: Boolean = false
         private set
     var currentModeLabel: String = "Offline"
+        private set
+    var currentAudioMode: AudioCaptureMode = AudioCaptureMode.MIX
         private set
     var currentBitrateKbps: Int = 0
         private set
@@ -63,7 +76,12 @@ class StreamStudioService : Service(), ConnectChecker {
 
     private fun initGenericStream() {
         if (genericStream == null) {
-            genericStream = GenericStream(baseContext, this, NoVideoSource(), MicrophoneSource()).apply {
+            genericStream = GenericStream(
+                baseContext,
+                this,
+                NoVideoSource(),
+                MicrophoneSource(MediaRecorder.AudioSource.DEFAULT)
+            ).apply {
                 getGlInterface().setForceRender(true, 15)
             }
         }
@@ -121,34 +139,118 @@ class StreamStudioService : Service(), ConnectChecker {
         return START_STICKY
     }
 
-    private fun applyMuteState() {
-        val micSource = genericStream?.audioSource as? MicrophoneSource
-        if (isMicMuted) {
-            micSource?.mute()
-        } else {
-            micSource?.unMute()
+    private fun buildStatusLabel(): String {
+        if (!isLive) {
+            return if (isMicMuted) "Offline • MIC MUTED" else "Offline"
         }
+        val audioTag = when {
+            currentModeLabel != "Phone Screen" -> {
+                if (isMicMuted) "MIC MUTED" else "Mic"
+            }
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> {
+                if (isMicMuted) "MIC MUTED" else "Mic Only (API 28)"
+            }
+            currentAudioMode == AudioCaptureMode.GAME_ONLY -> "Game Only"
+            currentAudioMode == AudioCaptureMode.MIX && isMicMuted -> "Game Audio (MIC MUTED)"
+            currentAudioMode == AudioCaptureMode.MIX -> "Game + Mic"
+            isMicMuted -> "MIC MUTED"
+            else -> "Mic Only"
+        }
+        return "LIVE [$currentModeLabel • $audioTag]"
+    }
+
+    /**
+     * Applies the right RootEncoder AudioSource for the current mode and mute state.
+     * In MIX mode, muting switches to InternalAudioSource so the mic goes silent while game audio continues.
+     */
+    private fun applyAudioSourceForCurrentState() {
+        val stream = genericStream ?: return
         val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-        audioManager.isMicrophoneMute = isMicMuted
+        val mp = activeMediaProjection
+
+        try {
+            if (currentModeLabel == "Phone Screen" && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                when (currentAudioMode) {
+                    AudioCaptureMode.GAME_ONLY -> {
+                        if (stream.audioSource !is InternalAudioSource) {
+                            stream.changeAudioSource(InternalAudioSource(mp))
+                        }
+                        audioManager.isMicrophoneMute = false
+                    }
+                    AudioCaptureMode.MIX -> {
+                        if (isMicMuted) {
+                            if (stream.audioSource !is InternalAudioSource) {
+                                stream.changeAudioSource(InternalAudioSource(mp))
+                            }
+                            audioManager.isMicrophoneMute = false
+                        } else {
+                            if (stream.audioSource !is MixAudioSource) {
+                                stream.changeAudioSource(MixAudioSource(mp))
+                            }
+                            audioManager.isMicrophoneMute = false
+                        }
+                    }
+                    AudioCaptureMode.MIC_ONLY -> {
+                        if (stream.audioSource !is MicrophoneSource) {
+                            stream.changeAudioSource(MicrophoneSource(MediaRecorder.AudioSource.DEFAULT))
+                        }
+                        val micSource = stream.audioSource as? MicrophoneSource
+                        if (isMicMuted) {
+                            micSource?.mute()
+                        } else {
+                            micSource?.unMute()
+                        }
+                        audioManager.isMicrophoneMute = isMicMuted
+                    }
+                }
+            } else {
+                // PC RTSP mode or Android 9 (API 28) fallback
+                if (stream.audioSource !is MicrophoneSource) {
+                    stream.changeAudioSource(MicrophoneSource(MediaRecorder.AudioSource.DEFAULT))
+                }
+                val micSource = stream.audioSource as? MicrophoneSource
+                if (isMicMuted) {
+                    micSource?.mute()
+                } else {
+                    micSource?.unMute()
+                }
+                audioManager.isMicrophoneMute = isMicMuted
+            }
+        } catch (e: Exception) {
+            onStatusChanged?.invoke("Audio switch error: ${e.message}")
+        }
+    }
+
+    fun setAudioCaptureMode(mode: AudioCaptureMode) {
+        currentAudioMode = mode
+        if (isLive && currentModeLabel == "Phone Screen") {
+            applyAudioSourceForCurrentState()
+            val status = buildStatusLabel()
+            updateServiceNotification(status)
+            onStatusChanged?.invoke(status)
+        }
     }
 
     fun reapplyMuteState() {
-        applyMuteState()
+        applyAudioSourceForCurrentState()
     }
 
     fun toggleMute(): Boolean {
         isMicMuted = !isMicMuted
-        applyMuteState()
+        applyAudioSourceForCurrentState()
         onMuteChanged?.invoke(isMicMuted)
-        val status = when {
-            isLive && isMicMuted -> "LIVE [$currentModeLabel] • MIC MUTED"
-            isLive -> "LIVE [$currentModeLabel]"
-            isMicMuted -> "Offline • MIC MUTED"
-            else -> "Offline"
-        }
+        val status = buildStatusLabel()
         if (isLive) updateServiceNotification(status)
         onStatusChanged?.invoke(status)
         return isMicMuted
+    }
+
+    private fun releaseMediaProjection() {
+        try {
+            activeMediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        activeMediaProjection = null
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -168,29 +270,39 @@ class StreamStudioService : Service(), ConnectChecker {
             startForegroundSafe("Connecting [$currentModeLabel]...", withMediaProjection = false)
 
             if (stream.isStreaming) stream.stopStream()
+            releaseMediaProjection()
+            stream.changeAudioSource(MicrophoneSource(MediaRecorder.AudioSource.DEFAULT))
+
             val maxBitrateBps = bitrateMbps * 1_000_000
-            val prepared = stream.prepareVideo(
+            val videoPrepared = stream.prepareVideo(
                 width = width,
                 height = height,
                 bitrate = maxBitrateBps,
                 fps = fps,
                 rotation = 0
-            ) && stream.prepareAudio(
+            )
+            val audioPrepared = stream.prepareAudio(
                 sampleRate = 44100,
-                isStereo = true,
-                bitrate = 128 * 1000
+                isStereo = false,
+                bitrate = 128 * 1000,
+                echoCanceler = false,
+                noiseSuppressor = false
             )
 
-            if (!prepared) {
-                stopBroadcast("Encoder prepare failed")
+            if (!videoPrepared) {
+                stopBroadcast("Video encoder prepare failed")
+                return
+            }
+            if (!audioPrepared) {
+                stopBroadcast("Audio encoder prepare failed (check Mic permission)")
                 return
             }
 
             setupAutoBitrate(maxBitrateBps)
             isLive = true
-            applyMuteState()
             onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
             stream.startStream(youtubeRtmpUrl)
+            applyAudioSourceForCurrentState()
         } catch (e: Exception) {
             stopBroadcast("Start error: ${e.message}")
         }
@@ -203,16 +315,19 @@ class StreamStudioService : Service(), ConnectChecker {
         width: Int,
         height: Int,
         fps: Int,
-        bitrateMbps: Int
+        bitrateMbps: Int,
+        audioMode: AudioCaptureMode = AudioCaptureMode.MIX
     ) {
         initGenericStream()
         val stream = genericStream ?: return
         currentModeLabel = "Phone Screen"
+        currentAudioMode = audioMode
 
         try {
             startForegroundSafe("Connecting [$currentModeLabel]...", withMediaProjection = true)
 
             if (stream.isStreaming) stream.stopStream()
+            releaseMediaProjection()
 
             val mpManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val mediaProjection = mpManager.getMediaProjection(resultCode, data)
@@ -220,33 +335,44 @@ class StreamStudioService : Service(), ConnectChecker {
                 stopBroadcast("MediaProjection permission denied")
                 return
             }
+            activeMediaProjection = mediaProjection
 
             val screenSource = ScreenSource(this, mediaProjection)
             stream.changeVideoSource(screenSource)
 
+            // Attach the selected game/mix/mic audio source BEFORE prepareAudio
+            applyAudioSourceForCurrentState()
+
             val maxBitrateBps = bitrateMbps * 1_000_000
-            val prepared = stream.prepareVideo(
+            val videoPrepared = stream.prepareVideo(
                 width = width,
                 height = height,
                 bitrate = maxBitrateBps,
                 fps = fps,
                 rotation = 0
-            ) && stream.prepareAudio(
+            )
+            val audioPrepared = stream.prepareAudio(
                 sampleRate = 44100,
-                isStereo = true,
-                bitrate = 128 * 1000
+                isStereo = false, // Mono avoids capture failures on Samsung hardware
+                bitrate = 128 * 1000,
+                echoCanceler = false, // Disabled so Android doesn't suppress game sound
+                noiseSuppressor = false
             )
 
-            if (!prepared) {
-                stopBroadcast("Screen encoder prepare failed")
+            if (!videoPrepared) {
+                stopBroadcast("Screen video encoder prepare failed")
+                return
+            }
+            if (!audioPrepared) {
+                stopBroadcast("Audio encoder prepare failed (check Mic permission)")
                 return
             }
 
             setupAutoBitrate(maxBitrateBps)
             isLive = true
-            applyMuteState()
-            onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+            onStatusChanged?.invoke("Connecting [$currentModeLabel • ${audioMode.displayName}]...")
             stream.startStream(youtubeRtmpUrl)
+            applyAudioSourceForCurrentState()
         } catch (e: Exception) {
             stopBroadcast("Screen start error: ${e.message}")
         }
@@ -259,6 +385,15 @@ class StreamStudioService : Service(), ConnectChecker {
             }
         } catch (_: Exception) {
         }
+        releaseMediaProjection()
+
+        // Ensure the device microphone isn't left muted globally after streaming ends
+        try {
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            audioManager.isMicrophoneMute = false
+        } catch (_: Exception) {
+        }
+
         bitrateAdapter = null
         currentBitrateKbps = 0
         onBitrateChanged?.invoke(0)
@@ -278,13 +413,13 @@ class StreamStudioService : Service(), ConnectChecker {
 
     // --- ConnectChecker callbacks ---
     override fun onConnectionStarted(url: String) {
-        onStatusChanged?.invoke("Connecting [$currentModeLabel]...")
+        onStatusChanged?.invoke("Connecting [$currentModeLabel • ${currentAudioMode.displayName}]...")
     }
 
     override fun onConnectionSuccess() {
         isLive = true
-        applyMuteState()
-        val status = if (isMicMuted) "LIVE [$currentModeLabel] • MIC MUTED" else "LIVE [$currentModeLabel]"
+        applyAudioSourceForCurrentState()
+        val status = buildStatusLabel()
         updateServiceNotification(status)
         onStatusChanged?.invoke(status)
     }

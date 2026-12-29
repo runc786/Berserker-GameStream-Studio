@@ -4,61 +4,65 @@ import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.os.Build
+import android.os.Handler
+import android.os.Looper
 
 class AudioRouter(
-    context: Context,
-    private val onActiveSourceChanged: (String) -> Unit
+    private val context: Context,
+    private val onActiveMicChanged: (String) -> Unit
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isStarted = false
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            updatePreferredMic()
+            updateActiveMicLabel()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            updatePreferredMic()
+            updateActiveMicLabel()
         }
     }
 
     fun start() {
-        audioManager.registerAudioDeviceCallback(deviceCallback, null)
-        updatePreferredMic()
-    }
-
-    fun stop() {
-        audioManager.unregisterAudioDeviceCallback(deviceCallback)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            audioManager.clearCommunicationDevice()
+        if (isStarted) return
+        isStarted = true
+        try {
+            audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+            updateActiveMicLabel()
+        } catch (_: Exception) {
+            onActiveMicChanged("Built-in Mic")
         }
     }
 
-    fun updatePreferredMic() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val devices = audioManager.availableCommunicationDevices
-            val headset = devices.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-            }
+    fun stop() {
+        if (!isStarted) return
+        isStarted = false
+        try {
+            audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        } catch (_: Exception) {
+        }
+    }
 
-            if (headset != null) {
-                audioManager.setCommunicationDevice(headset)
-                onActiveSourceChanged("Headset Mic (${headset.productName})")
-            } else {
-                audioManager.clearCommunicationDevice()
-                onActiveSourceChanged("Built-in Mic")
-            }
-        } else {
+    private fun updateActiveMicLabel() {
+        try {
             val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            val hasHeadset = inputs.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+            val label = when {
+                inputs.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                } -> "Bluetooth Mic"
+                inputs.any {
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+                } -> "USB Mic / Headset"
+                inputs.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET } -> "Wired Headset Mic"
+                else -> "Built-in Mic"
             }
-            onActiveSourceChanged(if (hasHeadset) "Headset Mic" else "Built-in Mic")
+            mainHandler.post { onActiveMicChanged(label) }
+        } catch (_: Exception) {
+            mainHandler.post { onActiveMicChanged("Built-in Mic") }
         }
     }
 }

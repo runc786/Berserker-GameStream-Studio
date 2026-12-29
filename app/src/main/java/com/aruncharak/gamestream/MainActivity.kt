@@ -5,6 +5,8 @@ import android.accounts.Account
 import android.accounts.AccountManager
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -34,9 +36,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
@@ -45,6 +49,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var appPrefs: AppPrefs
     private lateinit var audioRouter: AudioRouter
     private lateinit var notificationManager: NotificationManager
     private var previousInterruptionFilter: Int = NotificationManager.INTERRUPTION_FILTER_ALL
@@ -133,6 +138,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        CrashLogManager.install(applicationContext)
+        appPrefs = AppPrefs(this)
+
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
@@ -165,6 +173,19 @@ class MainActivity : ComponentActivity() {
                 BerserkerHomeScreen(activeMicLabel = activeMicLabel)
             }
         }
+    }
+
+    private fun getInstalledVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.1"
+        } catch (_: Exception) {
+            "1.1.1"
+        }
+    }
+
+    private fun copyTextToClipboard(label: String, text: String) {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
     }
 
     private fun requiredRuntimePermissions(): Array<String> = buildList {
@@ -225,23 +246,33 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         val scrollState = rememberScrollState()
 
+        val initialPlatform = remember {
+            StreamPlatform.entries.firstOrNull { it.name == appPrefs.selectedPlatformName }
+                ?: StreamPlatform.TWITCH
+        }
+        val initialAudioMode = remember {
+            AudioCaptureMode.entries.firstOrNull { it.name == appPrefs.audioCaptureMode }
+                ?: AudioCaptureMode.MIX
+        }
+
         var statusText by remember { mutableStateOf("Ready to stream") }
         var accessToken by remember { mutableStateOf<String?>(null) }
         var activeBroadcastId by remember { mutableStateOf<String?>(null) }
         var selectedAccount by remember { mutableStateOf<Account?>(null) }
 
-        var selectedPlatform by remember { mutableStateOf(StreamPlatform.TWITCH) }
-        var customServerUrl by remember { mutableStateOf(StreamPlatform.TWITCH.defaultIngestUrl) }
-        var streamKey by remember { mutableStateOf("") }
+        var selectedPlatform by remember { mutableStateOf(initialPlatform) }
+        var customServerUrl by remember { mutableStateOf(appPrefs.getServerUrl(initialPlatform)) }
+        var streamKey by remember { mutableStateOf(appPrefs.getStreamKey(initialPlatform)) }
 
-        var streamMode by remember { mutableStateOf("PHONE_SCREEN") }
-        var streamTitle by remember { mutableStateOf("Rise of the Tomb Raider Live | PC 1080p") }
-        var pcRtspUrl by remember { mutableStateOf("rtsp://192.168.1.100:8554/live") }
+        var streamMode by remember { mutableStateOf(appPrefs.streamMode) }
+        var selectedAudioMode by remember { mutableStateOf(initialAudioMode) }
+        var streamTitle by remember { mutableStateOf(appPrefs.streamTitle) }
+        var pcRtspUrl by remember { mutableStateOf(appPrefs.pcRtspUrl) }
 
-        var selectedRes by remember { mutableStateOf("1080p") }
-        var selectedFps by remember { mutableStateOf(60) }
-        var selectedBitrateMbps by remember { mutableStateOf(6) }
-        var selectedPrivacy by remember { mutableStateOf("unlisted") }
+        var selectedRes by remember { mutableStateOf(appPrefs.selectedRes) }
+        var selectedFps by remember { mutableIntStateOf(appPrefs.selectedFps) }
+        var selectedBitrateMbps by remember { mutableIntStateOf(if (appPrefs.selectedRes == "1080p") 6 else 4) }
+        var selectedPrivacy by remember { mutableStateOf(appPrefs.selectedPrivacy) }
 
         var pendingRtmpsUrl by remember { mutableStateOf<String?>(null) }
 
@@ -250,6 +281,14 @@ class MainActivity : ComponentActivity() {
         var maskScale by remember { mutableFloatStateOf(1.25f) }
         var maskOffsetY by remember { mutableFloatStateOf(-0.03f) }
         var calibrateTrigger by remember { mutableIntStateOf(0) }
+
+        // About & Diagnostics dialog states
+        var showAboutDialog by remember { mutableStateOf(false) }
+        var updateStatusText by remember { mutableStateOf("Tap Check for Updates to check GitHub.") }
+        var updateDownloadUrl by remember { mutableStateOf<String?>(null) }
+        var isCheckingUpdate by remember { mutableStateOf(false) }
+        var showCrashLogs by remember { mutableStateOf(false) }
+        var crashLogsText by remember { mutableStateOf("") }
 
         val authClient = remember { Identity.getAuthorizationClient(this) }
         val mediaProjectionManager = remember {
@@ -280,11 +319,10 @@ class MainActivity : ComponentActivity() {
             if (results[Manifest.permission.RECORD_AUDIO] == true) {
                 statusText = "Permissions granted — ready to stream"
             } else {
-                statusText = "Microphone permission is required to stream"
+                statusText = "Microphone permission is required to capture audio"
             }
         }
 
-        // Request core permissions cleanly on first launch
         LaunchedEffect(Unit) {
             val missing = requiredRuntimePermissions().filter {
                 ContextCompat.checkSelfPermission(this@MainActivity, it) != PackageManager.PERMISSION_GRANTED
@@ -395,11 +433,12 @@ class MainActivity : ComponentActivity() {
                     width = width,
                     height = height,
                     fps = selectedFps,
-                    bitrateMbps = selectedBitrateMbps
+                    bitrateMbps = selectedBitrateMbps,
+                    audioMode = selectedAudioMode
                 )
                 isServiceLive = svc.isLive
                 showControlsWhileLive = false
-                statusText = "Streaming to ${selectedPlatform.displayName}!"
+                statusText = "Streaming (${selectedAudioMode.displayName}) to ${selectedPlatform.displayName}!"
             } else {
                 statusText = "Screen capture permission cancelled"
             }
@@ -483,6 +522,21 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val audioSummaryLabel = when {
+            streamMode != "PHONE_SCREEN" -> if (isMicMuted) "MUTED" else activeMicLabel
+            selectedAudioMode == AudioCaptureMode.GAME_ONLY -> "Game Audio Only (Mic OFF)"
+            selectedAudioMode == AudioCaptureMode.MIX && isMicMuted -> "Game Audio ON • Mic MUTED"
+            selectedAudioMode == AudioCaptureMode.MIX -> "Game Audio + $activeMicLabel"
+            isMicMuted -> "MUTED"
+            else -> activeMicLabel
+        }
+
+        val audioSummaryColor = when {
+            selectedAudioMode == AudioCaptureMode.GAME_ONLY && streamMode == "PHONE_SCREEN" -> Color(0xFF00E5FF)
+            isMicMuted -> Color(0xFFFFB74D)
+            else -> Color(0xFF4CAF50)
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -495,7 +549,26 @@ class MainActivity : ComponentActivity() {
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Berserker Studio", style = MaterialTheme.typography.headlineSmall, color = Color.White)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Berserker Studio",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = Color.White
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            crashLogsText = CrashLogManager.readLogs(this@MainActivity)
+                            showAboutDialog = true
+                        }
+                    ) {
+                        Text("About")
+                    }
+                }
+
                 Text("Status: $statusText", color = Color(0xFFB0B8C4))
                 Text("Encoder: $serviceStatus", color = if (isServiceLive) Color(0xFF4CAF50) else Color(0xFFFFB74D))
                 if (isServiceLive && liveBitrateKbps > 0) {
@@ -504,10 +577,7 @@ class MainActivity : ComponentActivity() {
                         color = Color(0xFF00E5FF)
                     )
                 }
-                Text(
-                    "Active Mic: ${if (isMicMuted) "MUTED" else activeMicLabel}",
-                    color = if (isMicMuted) Color(0xFFFFB74D) else Color(0xFF4CAF50)
-                )
+                Text("Audio: $audioSummaryLabel", color = audioSummaryColor)
 
                 Text("Platform", color = Color(0xFFB0B8C4), style = MaterialTheme.typography.labelLarge)
                 Row(
@@ -519,7 +589,9 @@ class MainActivity : ComponentActivity() {
                             selected = selectedPlatform == platform,
                             onClick = {
                                 selectedPlatform = platform
-                                customServerUrl = platform.defaultIngestUrl
+                                appPrefs.selectedPlatformName = platform.name
+                                customServerUrl = appPrefs.getServerUrl(platform)
+                                streamKey = appPrefs.getStreamKey(platform)
                                 showStreamKeysState = false
                             },
                             label = { Text(platform.displayName) }
@@ -530,20 +602,48 @@ class MainActivity : ComponentActivity() {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = streamMode == "PC_RTSP",
-                        onClick = { streamMode = "PC_RTSP" },
+                        onClick = {
+                            streamMode = "PC_RTSP"
+                            appPrefs.streamMode = "PC_RTSP"
+                        },
                         label = { Text("PC RTSP") }
                     )
                     FilterChip(
                         selected = streamMode == "PHONE_SCREEN",
-                        onClick = { streamMode = "PHONE_SCREEN" },
+                        onClick = {
+                            streamMode = "PHONE_SCREEN"
+                            appPrefs.streamMode = "PHONE_SCREEN"
+                        },
                         label = { Text("Phone Screen") }
                     )
                 }
 
-                if (streamMode == "PC_RTSP") {
+                if (streamMode == "PHONE_SCREEN") {
+                    Text("Audio Source", color = Color(0xFFB0B8C4), style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        AudioCaptureMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = selectedAudioMode == mode,
+                                onClick = {
+                                    selectedAudioMode = mode
+                                    appPrefs.audioCaptureMode = mode.name
+                                    studioService?.setAudioCaptureMode(mode)
+                                    statusText = "Audio mode set to: ${mode.displayName}"
+                                },
+                                label = { Text(mode.displayName) }
+                            )
+                        }
+                    }
+                } else {
                     OutlinedTextField(
                         value = pcRtspUrl,
-                        onValueChange = { pcRtspUrl = it },
+                        onValueChange = {
+                            pcRtspUrl = it
+                            appPrefs.pcRtspUrl = it
+                        },
                         label = { Text("PC RTSP URL") },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -552,7 +652,10 @@ class MainActivity : ComponentActivity() {
                 if (selectedPlatform == StreamPlatform.YOUTUBE) {
                     OutlinedTextField(
                         value = streamTitle,
-                        onValueChange = { streamTitle = it },
+                        onValueChange = {
+                            streamTitle = it
+                            appPrefs.streamTitle = it
+                        },
                         label = { Text("YouTube Stream Title") },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -560,17 +663,17 @@ class MainActivity : ComponentActivity() {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
                             selected = selectedPrivacy == "unlisted",
-                            onClick = { selectedPrivacy = "unlisted" },
+                            onClick = { selectedPrivacy = "unlisted"; appPrefs.selectedPrivacy = "unlisted" },
                             label = { Text("Unlisted") }
                         )
                         FilterChip(
                             selected = selectedPrivacy == "public",
-                            onClick = { selectedPrivacy = "public" },
+                            onClick = { selectedPrivacy = "public"; appPrefs.selectedPrivacy = "public" },
                             label = { Text("Public") }
                         )
                         FilterChip(
                             selected = selectedPrivacy == "private",
-                            onClick = { selectedPrivacy = "private" },
+                            onClick = { selectedPrivacy = "private"; appPrefs.selectedPrivacy = "private" },
                             label = { Text("Private") }
                         )
                     }
@@ -592,7 +695,10 @@ class MainActivity : ComponentActivity() {
                 } else {
                     OutlinedTextField(
                         value = customServerUrl,
-                        onValueChange = { customServerUrl = it },
+                        onValueChange = {
+                            customServerUrl = it
+                            appPrefs.setServerUrl(selectedPlatform, it)
+                        },
                         label = { Text("${selectedPlatform.displayName} Server URL (RTMP/RTMPS)") },
                         placeholder = { Text("rtmp:// or rtmps://...") },
                         visualTransformation = keyTransformation,
@@ -601,8 +707,11 @@ class MainActivity : ComponentActivity() {
                     )
                     OutlinedTextField(
                         value = streamKey,
-                        onValueChange = { streamKey = it },
-                        label = { Text("${selectedPlatform.displayName} Stream Key") },
+                        onValueChange = {
+                            streamKey = it
+                            appPrefs.setStreamKey(selectedPlatform, it)
+                        },
+                        label = { Text("${selectedPlatform.displayName} Stream Key (Auto-Saved)") },
                         visualTransformation = keyTransformation,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -651,22 +760,30 @@ class MainActivity : ComponentActivity() {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
                         selected = selectedRes == "1080p",
-                        onClick = { selectedRes = "1080p"; selectedBitrateMbps = 6 },
+                        onClick = {
+                            selectedRes = "1080p"
+                            selectedBitrateMbps = 6
+                            appPrefs.selectedRes = "1080p"
+                        },
                         label = { Text("1080p (Auto)") }
                     )
                     FilterChip(
                         selected = selectedRes == "720p",
-                        onClick = { selectedRes = "720p"; selectedBitrateMbps = 4 },
+                        onClick = {
+                            selectedRes = "720p"
+                            selectedBitrateMbps = 4
+                            appPrefs.selectedRes = "720p"
+                        },
                         label = { Text("720p (Auto)") }
                     )
                     FilterChip(
                         selected = selectedFps == 60,
-                        onClick = { selectedFps = 60 },
+                        onClick = { selectedFps = 60; appPrefs.selectedFps = 60 },
                         label = { Text("60 FPS") }
                     )
                     FilterChip(
                         selected = selectedFps == 30,
-                        onClick = { selectedFps = 30 },
+                        onClick = { selectedFps = 30; appPrefs.selectedFps = 30 },
                         label = { Text("30 FPS") }
                     )
                 }
@@ -684,7 +801,7 @@ class MainActivity : ComponentActivity() {
                             showStreamKeysState = false
                             if (!hasCoreStreamPermissions()) {
                                 corePermissionsLauncher.launch(requiredRuntimePermissions())
-                                statusText = "Grant Microphone permission, then tap Go Live again"
+                                statusText = "Grant Microphone permission (required by Android for game audio too)"
                                 return@Button
                             }
                             if (selectedPlatform == StreamPlatform.YOUTUBE) {
@@ -764,9 +881,10 @@ class MainActivity : ComponentActivity() {
                                 isMicMuted = !isMicMuted
                             }
                         },
+                        enabled = !(streamMode == "PHONE_SCREEN" && selectedAudioMode == AudioCaptureMode.GAME_ONLY),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (isMicMuted) "Unmute" else "Mute")
+                        Text(if (isMicMuted) "Unmute Mic" else "Mute Mic")
                     }
                 }
 
@@ -903,6 +1021,116 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+
+            if (showAboutDialog) {
+                val installedVersion = remember { getInstalledVersionName() }
+                AlertDialog(
+                    onDismissRequest = { showAboutDialog = false },
+                    title = { Text("About Berserker Studio") },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Version: v$installedVersion")
+                            Text("Developer: Arun Charak")
+                            Text(
+                                "Privacy-first mobile & PC screen streaming studio with dynamic auto-bitrate and face-mask tracking.",
+                                color = Color(0xFFB0B8C4),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+
+                            HorizontalDivider()
+
+                            Text("App Updates", style = MaterialTheme.typography.titleSmall)
+                            Text(updateStatusText, color = Color(0xFF00E5FF), style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = !isCheckingUpdate,
+                                    onClick = {
+                                        isCheckingUpdate = true
+                                        updateStatusText = "Checking GitHub for updates..."
+                                        scope.launch {
+                                            val res = UpdateChecker.checkForUpdate(installedVersion)
+                                            updateStatusText = res.message
+                                            updateDownloadUrl = if (res.isUpdateAvailable) res.releaseUrl else null
+                                            isCheckingUpdate = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (isCheckingUpdate) "Checking..." else "Check for Updates")
+                                }
+                                if (updateDownloadUrl != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val url = updateDownloadUrl ?: return@OutlinedButton
+                                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        }
+                                    ) {
+                                        Text("Download")
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider()
+
+                            Text("Crash Logs (Bug Analysis)", style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        crashLogsText = CrashLogManager.readLogs(this@MainActivity)
+                                        showCrashLogs = !showCrashLogs
+                                    }
+                                ) {
+                                    Text(if (showCrashLogs) "Hide Logs" else "View Logs")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val logs = CrashLogManager.readLogs(this@MainActivity)
+                                        copyTextToClipboard("Berserker Crash Logs", logs)
+                                        statusText = "Crash logs copied to clipboard"
+                                    }
+                                ) {
+                                    Text("Copy")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        CrashLogManager.clearLogs(this@MainActivity)
+                                        crashLogsText = "No crash logs recorded."
+                                    }
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+
+                            if (showCrashLogs) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 100.dp, max = 220.dp)
+                                        .background(Color(0xFF0A0C0F))
+                                        .padding(8.dp)
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    Text(
+                                        text = crashLogsText,
+                                        color = Color(0xFFFFB74D),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showAboutDialog = false }) {
+                            Text("Close")
+                        }
+                    }
+                )
             }
         }
     }
